@@ -1,0 +1,15 @@
+Testing parser...
+[DEBUG] Available sheets: ['DRI II', 'DRI III']
+[DEBUG] Using sheet: 'DRI III'
+[DEBUG] Header row: 1
+[DEBUG] Headers: ['N°', 'ID_CONFORMACION', 'CEDULA', 'MUNICIPIO', 'VEREDA', 'NOMBRE', 'Verificados PAI/PARI/EDP', 'NOMBRE DEL PREDIO']
+[DEBUG] MUNICIPIO at column 4 (letter: D)
+[DEBUG] NOMBRE col=6, CEDULA col=3
+[DEBUG] Target municipio normalized: 'balboa'
+[DEBUG] ALL COLORED+DATA municipios: {'balboa': 347, 'bolivar': 161, 'caldono': 11, 'la vega': 55, 'el tambo': 44, 'sucre': 30}
+[DEBUG] Total colored+data rows: 648
+[DEBUG] Colored row 2: mun_raw='BALBOA' mun_norm='balboa' target='balboa' match=True
+[DEBUG] Colored row 3: mun_raw='BALBOA' mun_norm='balboa' target='balboa' match=True
+[DEBUG] Colored row 4: mun_raw='BALBOA' mun_norm='balboa' target='balboa' match=True
+[DEBUG] Found 347 rows for municipio 'BALBOA'
+Total returned rows for BALBOA: 347
