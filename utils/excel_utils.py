@@ -1,6 +1,7 @@
 import copy
 import shutil
 from openpyxl import load_workbook
+from openpyxl.cell.cell import MergedCell
 from openpyxl.styles import Alignment, PatternFill
 from utils.path_utils import win_safe_path
 
@@ -20,6 +21,25 @@ def normalize_key(s) -> str:
          .replace("-", "").replace("_", "").replace("\n", "") \
          .replace("\r", "").replace("°", "").replace("n°","n")
     return s.strip()
+
+def unmerge_rows(ws, first_row: int, last_row: int) -> int:
+    """
+    Split every merged range touching the rows we are about to write.
+
+    Cells inside a merge are MergedCell objects and raise
+    "'MergedCell' object attribute 'value' is read-only" on assignment.
+    Unmerging keeps the value of the top-left cell, and each appended row
+    needs its own writable cells anyway.
+    """
+    count = 0
+    for rng in list(ws.merged_cells.ranges):
+        if rng.min_row <= last_row and rng.max_row >= first_row:
+            ws.unmerge_cells(str(rng))
+            count += 1
+    if count:
+        print(f"[DEBUG] Unmerged {count} rango(s) en filas {first_row}-{last_row}")
+    return count
+
 
 def normalize_sheet(s) -> str:
     if not s: return ""
@@ -135,11 +155,17 @@ def append_rows_styled(existing_path: str, new_rows: list,
     
     print(f"[DEBUG] Last SIGNIFICANT data row detected at: {last_data_row}")
 
+    # ── Free the rows we are about to write ───────────────────────
+    # Templates often carry merged ranges below the last data row; those
+    # cells are read-only until the merge is split.
+    unmerge_rows(ws, last_data_row + 1, last_data_row + len(new_rows))
+
     # ── Get reference row for style ───────────────────────────────
     # Use the last row with data as reference for styles (borders, etc.)
     ref_row_cells = {
         cell.column: cell
         for cell in ws[last_data_row]
+        if not isinstance(cell, MergedCell)
     }
     
     norm_empty_fields = set(normalize_key(f) for f in (empty_fields or []))
@@ -181,6 +207,10 @@ def append_rows_styled(existing_path: str, new_rows: list,
         # Write to each column based on header
         for col_idx in range(1, len(headers) + 1):
             cell = ws.cell(row=new_row_idx, column=col_idx)
+            if isinstance(cell, MergedCell):
+                # Should not happen after unmerge_rows, but never crash on it.
+                print(f"[DEBUG] Celda combinada en fila {new_row_idx}, col {col_idx}: omitida")
+                continue
             header = headers[col_idx - 1]
 
             # ── Find value ─────────────────────────────────────
