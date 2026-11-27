@@ -14,9 +14,12 @@ import re
 from pathlib import Path
 from typing import Callable, List, Dict, Optional, Tuple
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+import json
+
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 # Debug prints carry accents and symbols ("→", "Ñ"). On Windows, when the
@@ -44,6 +47,7 @@ from services.batch import (
     pick_most_advanced,
 )
 from services import progress
+from services.rotulos import analyze_folder, build_excel, build_pdf
 from utils.text import normalize
 from utils.path_utils import win_safe_path
 
@@ -1025,6 +1029,116 @@ def _run_batch(
     summary["download_url"] = f"/api/download/{output_zip_name}"
     progress.finish(job_id, "completed", "Entrega procesada")
     return summary
+
+
+# ── Rótulos de títulos ───────────────────────────────────────────────
+
+ROTULOS_PHASES = [
+    {"key": "upload", "label": "Subiendo resoluciones"},
+    {"key": "read", "label": "Leyendo resoluciones"},
+]
+
+
+@app.post("/api/rotulos/scan")
+async def rotulos_scan(request: Request, job_id: str = ""):
+    """
+    One label per participant folder. Multipart:
+        manifest  JSON {"carpetas": [{"id", "carpeta", "vacia", "files": [i, …]}, …]}
+        f<i>      the candidate PDFs (planos and copias exentas are not sent)
+    job_id comes in the query string so progress exists while the upload runs.
+    """
+    job_id = progress.start(job_id or None, mode="rotulos")
+    progress.update(job_id, phases=ROTULOS_PHASES, phase_label=ROTULOS_PHASES[0]["label"], message="Subiendo resoluciones…")
+    tmp_dir = tempfile.mkdtemp(prefix="ds_r_", dir=_get_temp_base())
+    try:
+        # An entrega can hold thousands of PDFs: lift Starlette's default 1000-file limit.
+        form = await request.form(max_files=20000, max_fields=20000)
+        try:
+            carpetas = json.loads(form.get("manifest") or "{}").get("carpetas", [])
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=400, detail="Manifiesto de carpetas inválido.")
+        paths: Dict[str, str] = {}
+        for key, value in form.multi_items():
+            if key.startswith("f") and hasattr(value, "read"):
+                dest = os.path.join(tmp_dir, f"{key}.pdf")
+                await _save_upload(value, dest)
+                paths[key[1:]] = dest
+        await form.close()
+        items = await run_in_threadpool(_run_rotulos, carpetas, paths, job_id)
+        progress.finish(job_id, "completed", f"{len(items)} carpetas leídas")
+        return {"job_id": job_id, "items": items}
+    except HTTPException as e:
+        progress.finish(job_id, "error", str(e.detail))
+        raise
+    except Exception as e:
+        print(f"[FATAL ERROR ROTULOS] {traceback.format_exc()}")
+        progress.finish(job_id, "error", str(e))
+        raise HTTPException(status_code=500, detail=f"Error leyendo las resoluciones: {e}")
+    finally:
+        win_rmtree(tmp_dir)
+
+
+def _run_rotulos(carpetas: List[Dict], paths: Dict[str, str], job_id: str) -> List[Dict]:
+    total = len(carpetas)
+    items = []
+    for n, c in enumerate(carpetas):
+        progress.update(
+            job_id,
+            phase="read",
+            phase_label=ROTULOS_PHASES[1]["label"],
+            percent=30 + 69 * n / max(total, 1),
+            participantes_done=n,
+            participantes_total=total,
+            message=c.get("carpeta", ""),
+        )
+        pdfs = [paths[str(i)] for i in c.get("files", []) if str(i) in paths]
+        item = analyze_folder(c.get("carpeta", ""), pdfs, bool(c.get("vacia")))
+        item["id"] = c.get("id")
+        items.append(item)
+    return items
+
+
+@app.post("/api/rotulos/parse")
+async def rotulos_parse(file: UploadFile = File(...), carpeta: str = Form(default="")):
+    """Read one replacement resolution uploaded from the review screen."""
+    tmp_dir = tempfile.mkdtemp(prefix="ds_rp_", dir=_get_temp_base())
+    try:
+        dest = os.path.join(tmp_dir, "resolucion.pdf")
+        await _save_upload(file, dest)
+        return await run_in_threadpool(analyze_folder, carpeta, [dest])
+    finally:
+        win_rmtree(tmp_dir)
+
+
+ROTULOS_EXPORTS = {
+    "xlsx": (build_excel, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    "pdf": (build_pdf, "application/pdf"),
+}
+
+
+@app.post("/api/rotulos/export/{formato}")
+async def rotulos_export(formato: str, payload: dict):
+    """payload: {"nombre": str, "items": [{categoria, responsable, carpeta, rotulo}]} -> .xlsx | .pdf"""
+    if formato not in ROTULOS_EXPORTS:
+        raise HTTPException(status_code=400, detail=f"Formato no soportado: {formato}. Use xlsx o pdf.")
+    items = payload.get("items") or []
+    if not items:
+        raise HTTPException(status_code=400, detail="No hay rótulos para generar.")
+    build, media_type = ROTULOS_EXPORTS[formato]
+    nombre = re.sub(r'[<>:"/\\|?*]', "", str(payload.get("nombre") or "")).strip().upper() or "TITULOS"
+    tmp_dir = tempfile.mkdtemp(prefix="ds_rx_", dir=_get_temp_base())
+    out = os.path.join(tmp_dir, f"rotulos.{formato}")
+    try:
+        await run_in_threadpool(build, items, out)
+    except Exception:
+        win_rmtree(tmp_dir)
+        raise
+    return FileResponse(
+        path=out,
+        filename=f"ROTULOS_{nombre}.{formato}",
+        media_type=media_type,
+        background=BackgroundTask(win_rmtree, tmp_dir),
+    )
 
 
 @app.get("/api/progress/{job_id}")
